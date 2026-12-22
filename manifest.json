@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "GP Coretax PDF Downloader",
+  "version": "1.0.0",
+  "description": "Membantu mengunduh PDF Faktur Pajak dan Bukti Potong dari halaman Coretax yang sedang dibuka.",
+  "permissions": ["storage", "downloads", "activeTab"],
+  "host_permissions": ["https://*.pajak.go.id/*"],
+  "background": {
+    "service_worker": "background/service-worker.js"
+  },
+  "action": {
+    "default_title": "GP Coretax PDF Downloader",
+    "default_popup": "popup/popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.pajak.go.id/*"],
+      "js": ["content/content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
