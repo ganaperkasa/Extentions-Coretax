@@ -1,63 +1,53 @@
-const STORAGE_KEY = "cpd_downloaded_documents";
-let pendingIdentifiers = [];
+const HISTORY = "cpd_downloaded_documents";
+const CORETAX = /^(blob:)?https:\/\/([^/]+\.)?pajak\.go\.id\//i;
+const session = chrome.storage.session;
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (message?.type === "CPD_SET_PENDING" && message.identifier) {
-    pendingIdentifiers.push({
-      identifier: message.identifier,
-      kind: message.kind || "dokumen",
-      createdAt: Date.now()
-    });
-    sendResponse({ ok: true });
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type === "CPD_SET_PENDING") {
+    session.set({ pending: { key: msg.key, filename: msg.filename } })
+      .then(() => sendResponse({ ok: true }));
     return true;
   }
-
-  if (message?.type === "CPD_GET_STATUS") {
-    chrome.storage.local.get([STORAGE_KEY], (data) => {
-      sendResponse({
-        ok: true,
-        downloaded: data[STORAGE_KEY] || []
-      });
-    });
+  if (msg?.type === "CPD_IS_PENDING") {
+    session.get("pending").then((d) => sendResponse({ pending: !!d.pending }));
+    return true;
+  }
+  if (msg?.type === "CPD_CLEAR_PENDING") {
+    session.remove("pending").then(() => sendResponse({ ok: true }));
     return true;
   }
 });
 
-chrome.downloads.onCreated.addListener(async (downloadItem) => {
-  const pending = pendingIdentifiers.shift();
-  if (!pending) return;
+// Ganti nama hanya untuk PDF yang berasal dari Coretax dan sedang ditunggu.
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  (async () => {
+    const { pending, active = {} } = await session.get(["pending", "active"]);
+    const fromCoretax = [item.url, item.finalUrl, item.referrer]
+      .some((u) => CORETAX.test(u || ""));
+    const isPdf = /pdf/i.test(item.mime) || /\.pdf$/i.test(item.filename);
+    if (!pending || !fromCoretax || !isPdf) return suggest();
 
-  const data = await chrome.storage.local.get(["cpd_active_downloads"]);
-  const active = data.cpd_active_downloads || {};
-  active[downloadItem.id] = pending;
-  await chrome.storage.local.set({ cpd_active_downloads: active });
+    active[item.id] = pending.key;
+    await session.set({ active });
+    await session.remove("pending");
+    suggest({ filename: pending.filename, conflictAction: "uniquify" });
+  })().catch(() => suggest());
+  return true;
 });
 
 chrome.downloads.onChanged.addListener(async (delta) => {
-  if (!delta.state || delta.state.current !== "complete") return;
+  const status = delta.state?.current;
+  if (status !== "complete" && status !== "interrupted") return;
+  const { active = {} } = await session.get("active");
+  const key = active[delta.id];
+  if (!key) return;
 
-  const data = await chrome.storage.local.get(["cpd_active_downloads", STORAGE_KEY]);
-  const active = data.cpd_active_downloads || {};
-  const item = active[delta.id];
-  if (!item) return;
-
-  const downloaded = data[STORAGE_KEY] || [];
-  const entry = {
-    identifier: item.identifier,
-    kind: item.kind,
-    completedAt: new Date().toISOString()
-  };
-
-  const next = downloaded.filter((x) => x.identifier !== entry.identifier);
-  next.push(entry);
-
+  if (status === "complete") {
+    const data = await chrome.storage.local.get(HISTORY);
+    const list = (data[HISTORY] || []).filter((x) => x.identifier !== key);
+    list.push({ identifier: key, completedAt: new Date().toISOString() });
+    await chrome.storage.local.set({ [HISTORY]: list });
+  }
   delete active[delta.id];
-  await chrome.storage.local.set({
-    [STORAGE_KEY]: next,
-    cpd_active_downloads: active
-  });
-});
-
-chrome.downloads.onErased.addListener((downloadId) => {
-  // Riwayat unduhan extension tidak dihapus ketika riwayat browser dibersihkan.
+  await session.set({ active });
 });

@@ -2,106 +2,127 @@
   if (window.__CPD_LOADED__) return;
   window.__CPD_LOADED__ = true;
 
-  const STORAGE_KEY = "cpd_downloaded_documents";
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const HISTORY = "cpd_downloaded_documents";
+  const WP = "cpd_nama_wp";
+  const BULAN = ["JANUARI","FEBRUARI","MARET","APRIL","MEI","JUNI","JULI",
+    "AGUSTUS","SEPTEMBER","OKTOBER","NOVEMBER","DESEMBER"];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const clean = (s) => (s || "").replace(/\s+/g, " ").trim();
   const state = { running: false, paused: false, stop: false };
+  const $ = (sel) => document.getElementById("cpd-panel")?.shadowRoot.querySelector(sel);
 
-  const send = (type, extra = {}) =>
-    chrome.runtime.sendMessage({ type, ...extra }).catch(() => null);
+  const pdfButton = (row) => row.querySelector("i.pi-file-pdf")?.closest("button");
+  const getRows = () =>
+    [...document.querySelectorAll("tbody.p-datatable-tbody > tr")]
+      .filter((r) => r.offsetParent !== null && pdfButton(r));
+  const signature = () => getRows().map((r) => clean(r.textContent)).join("|");
 
-  function pageKind() {
-    const url = location.href.toLowerCase();
-    const text = (document.body?.innerText || "").toLowerCase();
-    if (url.includes("efaktur") || text.includes("nomor faktur pajak")) return "Faktur Pajak";
-    if (url.includes("ebupot") || text.includes("bukti potong saya") || text.includes("nomor pemotongan")) return "Bukti Potong";
-    return "Coretax";
-  }
-
-  function visible(el) {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.display !== "none" && s.visibility !== "hidden";
-  }
-
-  function getRows() {
-    return [...document.querySelectorAll("table tbody tr")]
-      .filter(visible)
-      .filter((row) => row.querySelectorAll("td").length > 1);
-  }
-
-  function getIdentifier(row) {
-    const headers = [...document.querySelectorAll("table thead th")];
-    const headerIndex = headers.findIndex((th) => {
-      const t = (th.innerText || "").toLowerCase();
-      return t.includes("nomor faktur pajak") || t.includes("nomor pemotongan");
+  function readRow(row) {
+    const headers = [...row.closest("table").querySelectorAll("thead tr:first-child th")]
+      .map((th) => clean(th.textContent).toLowerCase());
+    const cells = row.querySelectorAll(":scope > td");
+    const data = {};
+    headers.forEach((header, i) => {
+      const td = cells[i]?.cloneNode(true);
+      td?.querySelector(".p-column-title")?.remove();
+      data[header] = clean(td?.textContent);
     });
+    return data;
+  }
 
-    const cells = [...row.querySelectorAll("td")];
-    if (headerIndex >= 0 && cells[headerIndex]) {
-      const value = cells[headerIndex].innerText.trim();
-      if (value) return value;
+  function detectType(d) {
+    if ("nomor pemotongan" in d) return "BUPOT";
+    const retur = "nomor retur" in d;
+    if (!retur && !("nomor faktur pajak" in d)) return null;
+    const masukan = "nama penjual" in d;
+    if (retur) return masukan ? "RPM" : "RPK";
+    return masukan ? "PM" : "PK";
+  }
+
+  function describe(row, namaWP) {
+    const d = readRow(row);
+    const type = detectType(d);
+    if (!type) return null;
+
+    const bulan = clean(d["masa pajak (bulan)"] || d["masa pajak"]).toUpperCase();
+    const tahun = d["masa pajak (tahun)"] || d["tahun"] || "";
+    const lawan = d["nama pemotong"] || d["nama penjual"] || d["nama pembeli"];
+    let parts, numbers;
+    if (type === "BUPOT") {
+      numbers = [d["nomor pemotongan"]];
+      parts = [type, d["jenis pajak"], `${bulan} ${tahun}`, lawan, ...numbers];
+    } else if (type.startsWith("R")) {
+      numbers = [d["nomor faktur"], d["nomor retur"]];
+      parts = [type, `${bulan} ${tahun}`, lawan, ...numbers];
+    } else {
+      numbers = [d["nomor faktur pajak"]];
+      parts = [type, `${bulan} ${tahun}`, lawan, ...numbers, d["referensi"]];
     }
+    parts.push(namaWP);
 
-    // Fallback: cari teks yang paling menyerupai nomor dokumen di baris.
-    const candidates = cells.map((td) => td.innerText.trim()).filter(Boolean);
-    return candidates.find((x) => /^[A-Z0-9][A-Z0-9./-]{5,}$/i.test(x)) || candidates[1] || "";
+    const name = parts
+      .map((p) => clean(p).replace(/[\\/:*?"<>|~]/g, "-") || "-")
+      .join("_").slice(0, 200);
+    const month = BULAN.indexOf(bulan) + 1;
+    return {
+      key: [type, ...numbers].join("|"),
+      filename: `${month || "-"}. ${name}.pdf`
+    };
   }
 
-  function isPdfControl(el) {
-    const meta = [
-      el.getAttribute("aria-label"),
-      el.getAttribute("title"),
-      el.getAttribute("data-testid"),
-      el.className?.baseVal || el.className,
-      el.innerText,
-      el.querySelector("svg")?.getAttribute("class"),
-      el.querySelector("i")?.className
-    ].join(" ").toLowerCase();
-
-    const href = el.getAttribute("href") || "";
-    return /pdf|download|unduh|file-pdf/.test(meta) || /\.pdf([?#]|$)/i.test(href);
+  function findNext() {
+    const next = document.querySelector(".p-paginator-next");
+    if (!next || next.disabled || next.classList.contains("p-disabled")) return null;
+    return next;
   }
 
-  function findPdfControl(row) {
-    const controls = [...row.querySelectorAll('a,button,[role="button"]')].filter(visible);
-    const explicit = controls.find(isPdfControl);
-    if (explicit) return explicit;
+  function status(text) {
+    const el = $("#cpd-status");
+    if (el) el.textContent = text;
+  }
 
-    // Berdasarkan screenshot: tombol PDF merupakan ikon aksi terakhir pada kolom AKSI.
-    const firstCell = row.querySelector("td");
-    if (firstCell) {
-      const actionControls = [...firstCell.querySelectorAll('a,button,[role="button"]')].filter(visible);
-      if (actionControls.length >= 2) return actionControls[actionControls.length - 1];
+  function progress(done, total) {
+    if (!$("#cpd-count")) return;
+    $("#cpd-count").textContent = `${done} / ${total}`;
+    $("#cpd-bar").style.width = total ? `${Math.round(done / total * 100)}%` : "0%";
+  }
+
+  function setButtons(running) {
+    if (!$("#cpd-start")) return;
+    $("#cpd-start").disabled = running;
+    $("#cpd-pause").disabled = !running;
+    $("#cpd-stop").disabled = !running;
+    $("#cpd-pause").textContent = "Jeda";
+  }
+
+  function togglePause() {
+    if (!state.running) return;
+    state.paused = !state.paused;
+    const btn = $("#cpd-pause");
+    if (btn) btn.textContent = state.paused ? "Lanjutkan" : "Jeda";
+  }
+
+  async function downloadOne(doc) {
+    await chrome.runtime.sendMessage({ type: "CPD_SET_PENDING", ...doc.info });
+    doc.button.click();
+    for (let i = 0; i < 100; i++) {
+      await sleep(300);
+      const res = await chrome.runtime.sendMessage({ type: "CPD_IS_PENDING" });
+      if (!res.pending) return true;
     }
-    return null;
+    await chrome.runtime.sendMessage({ type: "CPD_CLEAR_PENDING" });
+    return false;
   }
 
-  function findNextButton() {
-    const candidates = [...document.querySelectorAll('button,a,[role="button"]')].filter(visible);
-    return candidates.find((el) => {
-      const label = [
-        el.getAttribute("aria-label"),
-        el.getAttribute("title"),
-        el.innerText,
-        el.className?.baseVal || el.className
-      ].join(" ").toLowerCase();
-      return /next|selanjutnya|berikutnya|p-paginator-next|pagination-next/.test(label);
-    }) || candidates.find((el) => ["›", ">", "»"].includes((el.innerText || "").trim()));
-  }
-
-  function isDisabled(el) {
-    return !el || el.disabled || el.getAttribute("aria-disabled") === "true" ||
-      el.classList.contains("disabled") || el.closest(".disabled");
-  }
-
-  function showPanel() {
+  async function showPanel() {
     if (document.getElementById("cpd-panel")) return;
     const panel = document.createElement("div");
     panel.id = "cpd-panel";
-    panel.innerHTML = `
+    const root = panel.attachShadow({ mode: "open" });
+    root.innerHTML = `
       <div class="cpd-head"><b>Coretax PDF Downloader</b><button id="cpd-close" title="Tutup">×</button></div>
       <div class="cpd-sub" id="cpd-kind"></div>
+      <input id="cpd-wp" placeholder="Nama WP">
       <div class="cpd-stat"><span id="cpd-status">Siap</span><b id="cpd-count">0 / 0</b></div>
       <div class="cpd-track"><div id="cpd-bar"></div></div>
       <div class="cpd-actions">
@@ -111,175 +132,130 @@
       </div>
       <div class="cpd-note">Gunakan pada halaman daftar dokumen. Jangan tutup tab selama proses berjalan.</div>
     `;
-    Object.assign(panel.style, {
-      position: "fixed", right: "18px", bottom: "18px", width: "310px",
-      zIndex: "2147483647", background: "#fff", color: "#172554",
-      border: "1px solid #dbe2f0", borderRadius: "12px", padding: "14px",
-      boxShadow: "0 8px 30px rgba(15,23,42,.22)", font: "13px Arial,sans-serif"
-    });
     const style = document.createElement("style");
     style.textContent = `
-      #cpd-panel .cpd-head{display:flex;justify-content:space-between;align-items:center;font-size:14px}
-      #cpd-panel button{border:0;border-radius:7px;padding:8px 10px;cursor:pointer;background:#1e2d68;color:#fff}
-      #cpd-panel button:disabled{opacity:.45;cursor:not-allowed}
-      #cpd-panel #cpd-close{background:#eef1f7;color:#26345e;padding:2px 8px;font-size:18px}
-      #cpd-panel .cpd-sub{color:#64748b;margin:8px 0}
-      #cpd-panel .cpd-stat{display:flex;justify-content:space-between;margin:10px 0}
-      #cpd-panel .cpd-track{height:8px;background:#e8edf5;border-radius:9px;overflow:hidden}
-      #cpd-panel #cpd-bar{height:100%;width:0;background:#16a34a;transition:width .2s}
-      #cpd-panel .cpd-actions{display:flex;gap:6px;margin-top:12px}
-      #cpd-panel .cpd-actions button:first-child{flex:1}
-      #cpd-panel .cpd-note{font-size:11px;color:#64748b;line-height:1.4;margin-top:10px}
+      :host{all:initial!important;position:fixed!important;right:18px!important;bottom:18px!important;width:310px!important;
+        box-sizing:border-box!important;display:block!important;z-index:2147483647!important;background:#fff!important;
+        color:#172554!important;border:1px solid #dbe2f0!important;border-radius:12px!important;padding:14px!important;
+        box-shadow:0 8px 30px rgba(15,23,42,.22)!important;font:13px Arial,sans-serif!important}
+      .cpd-head{display:flex;justify-content:space-between;align-items:center;font-size:14px}
+      button{border:0;border-radius:7px;padding:8px 10px;cursor:pointer;background:#1e2d68;color:#fff}
+      button:disabled{opacity:.45;cursor:not-allowed}
+      #cpd-close{background:#eef1f7;color:#26345e;padding:2px 8px;font-size:18px}
+      .cpd-sub{color:#64748b;margin:8px 0}
+      #cpd-wp{width:100%;box-sizing:border-box;border:1px solid #dbe2f0;border-radius:7px;padding:8px 10px}
+      .cpd-stat{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin:10px 0}
+      #cpd-status{flex:1;min-width:0;overflow-wrap:anywhere;line-height:1.4}
+      #cpd-count{white-space:nowrap;line-height:1.4}
+      .cpd-track{height:8px;background:#e8edf5;border-radius:9px;overflow:hidden}
+      #cpd-bar{height:100%;width:0;background:#16a34a;transition:width .2s}
+      .cpd-actions{display:flex;gap:6px;margin-top:12px}
+      .cpd-actions button:first-child{flex:1}
+      .cpd-note{font-size:11px;color:#64748b;line-height:1.4;margin-top:10px}
     `;
-    document.documentElement.append(style, panel);
-    panel.querySelector("#cpd-kind").textContent = `Halaman terdeteksi: ${pageKind()}`;
-    panel.querySelector("#cpd-close").onclick = () => panel.remove();
-    panel.querySelector("#cpd-start").onclick = start;
-    panel.querySelector("#cpd-pause").onclick = togglePause;
-    panel.querySelector("#cpd-stop").onclick = () => { state.stop = true; state.paused = false; };
+    root.prepend(style);
+    document.documentElement.append(panel);
+    $("#cpd-close").onclick = () => panel.remove();
+    $("#cpd-start").onclick = start;
+    $("#cpd-pause").onclick = togglePause;
+    $("#cpd-stop").onclick = () => { state.stop = true; state.paused = false; };
+    $("#cpd-wp").value = (await chrome.storage.local.get(WP))[WP] || "";
+    setButtons(state.running);
+    refreshIdle();
   }
 
-  function updatePanel(status, done, total) {
-    const panel = document.getElementById("cpd-panel");
-    if (!panel) return;
-    panel.querySelector("#cpd-status").textContent = status;
-    panel.querySelector("#cpd-count").textContent = `${done} / ${total}`;
-    panel.querySelector("#cpd-bar").style.width = total ? `${Math.round(done / total * 100)}%` : "0%";
-  }
-
-  function setButtons(running) {
-    const panel = document.getElementById("cpd-panel");
-    if (!panel) return;
-    panel.querySelector("#cpd-start").disabled = running;
-    panel.querySelector("#cpd-pause").disabled = !running;
-    panel.querySelector("#cpd-stop").disabled = !running;
-  }
-
-  function togglePause() {
-    state.paused = !state.paused;
-    const btn = document.querySelector("#cpd-pause");
-    if (btn) btn.textContent = state.paused ? "Lanjutkan" : "Jeda";
-    updatePanel(state.paused ? "Dijeda" : "Melanjutkan...", 0, 0);
-  }
-
-  async function waitWhilePaused() {
-    while (state.paused && !state.stop) await sleep(250);
-  }
-
-  async function waitForPageChange(oldRowsText) {
-    for (let i = 0; i < 30; i++) {
-      await sleep(400);
-      const now = getRows().map(getIdentifier).join("|");
-      if (now && now !== oldRowsText) return true;
-    }
-    return false;
+  function refreshIdle() {
+    if (!$("#cpd-kind")) return;
+    const headers = [...document.querySelectorAll("thead tr:first-child th")]
+      .map((th) => clean(th.textContent).toLowerCase());
+    const kind = headers.includes("nomor pemotongan") ? "Bukti Potong"
+      : headers.some((h) => h.startsWith("nomor faktur")) ? "Faktur Pajak" : "Coretax";
+    $("#cpd-kind").textContent = `Halaman terdeteksi: ${kind}`;
+    if (!state.running && $("#cpd-status").textContent === "Siap") progress(0, getRows().length);
   }
 
   async function start() {
     if (state.running) return;
-    const kind = pageKind();
-    if (kind === "Coretax") {
-      alert("Halaman tidak dikenali sebagai daftar e-Faktur atau e-Bupot. Buka halaman daftar dokumen terlebih dahulu.");
-      return;
-    }
+    await showPanel();
+    const namaWP = clean($("#cpd-wp").value || (await chrome.storage.local.get(WP))[WP]);
+    if (!namaWP) return alert("Isi Nama WP dulu.");
+    if (!getRows().length) return alert("Data belum ada. Klik Muat data dulu.");
+    if (!confirm(`Nama WP: ${namaWP}\nLanjutkan unduh?`)) return;
 
-    state.running = true;
-    state.paused = false;
-    state.stop = false;
+    await chrome.storage.local.set({ [WP]: namaWP });
+    Object.assign(state, { running: true, paused: false, stop: false });
     setButtons(true);
+    let done = 0, skipped = 0, page = 1, redownload = null, note = "";
 
     try {
-      const stored = await chrome.storage.local.get([STORAGE_KEY]);
-      const history = stored[STORAGE_KEY] || [];
+      const history = (await chrome.storage.local.get(HISTORY))[HISTORY] || [];
       const seen = new Set(history.map((x) => x.identifier));
-      let done = 0, skipped = 0, failed = 0, page = 1;
-      const confirmedDuplicates = new Set();
 
       while (!state.stop) {
-        await waitWhilePaused();
-        const rows = getRows();
-        if (!rows.length) {
-          updatePanel("Tidak ada baris data yang terdeteksi", done, done + failed);
-          break;
-        }
+        const docs = getRows()
+          .map((row) => ({ button: pdfButton(row), info: describe(row, namaWP) }));
 
-        const docs = rows.map((row) => ({
-          row,
-          identifier: getIdentifier(row),
-          control: findPdfControl(row)
-        })).filter((x) => x.identifier && x.control);
+        let processed = 0;
+        progress(0, docs.length);
 
-        const duplicates = docs.filter((x) => seen.has(x.identifier));
-        if (duplicates.length && !confirmedDuplicates.has("yes")) {
-          const choice = confirm(
-            `${duplicates.length} dokumen pada halaman ini pernah tercatat selesai diunduh.\n\n` +
-            `Pilih OK untuk mengunduh ulang dokumen tersebut, atau Cancel untuk melewatinya.\n` +
-            `Pilihan ini berlaku untuk seluruh proses saat ini.`
-          );
-          confirmedDuplicates.add(choice ? "yes" : "no");
-          if (!choice) duplicates.forEach((x) => skipped++);
-        }
-
-        const allowDuplicates = confirmedDuplicates.has("yes");
         for (const doc of docs) {
-          await waitWhilePaused();
+          progress(processed, docs.length);
+          while (state.paused && !state.stop) await sleep(250);
           if (state.stop) break;
-          if (seen.has(doc.identifier) && !allowDuplicates) continue;
+          if (!doc.info || doc.button.disabled) { skipped++; processed++; continue; }
 
-          try {
-            updatePanel(`Mengunduh halaman ${page}: ${doc.identifier}`, done, done + failed + docs.length);
-            await send("CPD_SET_PENDING", { identifier: doc.identifier, kind });
-            doc.control.click();
-            done++;
-            seen.add(doc.identifier);
-            await sleep(1800);
-          } catch (err) {
-            failed++;
-            console.error("[CPD] Gagal klik dokumen", doc.identifier, err);
+          if (seen.has(doc.info.key)) {
+            if (redownload === null) {
+              redownload = confirm("Ada dokumen yang sudah pernah diunduh.\n" +
+                "OK = unduh ulang semuanya, Cancel = lewati semuanya.");
+            }
+            if (!redownload) { skipped++; processed++; continue; }
           }
+
+          status(`Mengunduh halaman ${page}: ${doc.info.filename}`);
+          if (!(await downloadOne(doc))) {
+            note = `\nBerhenti: unduhan tidak muncul untuk\n${doc.info.filename}`;
+            state.stop = true;
+            break;
+          }
+          done++;
+          processed++;
+          seen.add(doc.info.key);
+          await sleep(800);
         }
 
-        if (state.stop) break;
-        const next = findNextButton();
-        if (isDisabled(next)) break;
-
-        const oldRowsText = getRows().map(getIdentifier).join("|");
+        progress(processed, docs.length);
+        const next = findNext();
+        if (state.stop || !next) break;
+        const before = signature();
         next.click();
-        const changed = await waitForPageChange(oldRowsText);
-        if (!changed) {
-          updatePanel("Pagination tidak berubah / perlu pemeriksaan selector", done, done + failed);
-          break;
+        let changed = false;
+        for (let i = 0; i < 40 && !changed; i++) {
+          await sleep(400);
+          changed = getRows().length > 0 && signature() !== before;
         }
+        if (!changed) { note = "\nHalaman berikutnya tidak termuat."; break; }
         page++;
       }
-
-      updatePanel(
-        state.stop ? "Dihentikan" : "Selesai diproses",
-        done,
-        done + failed
-      );
-      alert(`Proses selesai.\nDipicu: ${done}\nDilewati: ${skipped}\nGagal klik: ${failed}\n\nCatatan: jumlah dipicu bukan jaminan PDF selesai tersimpan. Periksa daftar unduhan Chrome.`);
     } catch (error) {
       console.error("[CPD]", error);
-      updatePanel("Terjadi kesalahan. Lihat Console.", 0, 0);
-      alert("Terjadi kesalahan saat menjalankan downloader. Buka Console browser untuk detail.");
+      note = "\nTerjadi kesalahan, lihat Console.";
     } finally {
       state.running = false;
       setButtons(false);
-      const pause = document.querySelector("#cpd-pause");
-      if (pause) pause.textContent = "Jeda";
+      status(`${state.stop ? "Dihentikan" : "Selesai"}: ${done} diunduh, ${skipped} dilewati`);
+      alert(`Diunduh: ${done}\nDilewati: ${skipped}${note}`);
     }
   }
 
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message?.type === "CPD_SHOW") showPanel();
-    if (message?.type === "CPD_START") start();
-    if (message?.type === "CPD_PAUSE") togglePause();
-    if (message?.type === "CPD_STOP") state.stop = true;
-    sendResponse?.({ ok: true });
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg?.type === "CPD_SHOW") showPanel();
+    if (msg?.type === "CPD_START") start();
+    if (msg?.type === "CPD_PAUSE") togglePause();
+    if (msg?.type === "CPD_STOP") state.stop = true;
+    sendResponse({ ok: true });
   });
 
-  if (/pajak\.go\.id$/i.test(location.hostname)) {
-    setTimeout(showPanel, 1200);
-  }
+  setTimeout(showPanel, 1200);
+  setInterval(refreshIdle, 1500);
 })();
